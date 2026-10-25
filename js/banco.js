@@ -1,496 +1,224 @@
 /* ==========================================================================
-   banco.js - Camada de acesso aos dados do StockMaster
+   banco.js - Camada de comunicação com a API do StockMaster
    --------------------------------------------------------------------------
-   Todo o acesso a dados do sistema passa por este arquivo. Nesta entrega os
-   registros sao gravados no armazenamento local do navegador (Web Storage),
-   seguindo exatamente a estrutura das tabelas modeladas na secao 4 da
-   documentacao: tb_usuario, tb_categoria, tb_produto, tb_venda e
-   tb_item_venda.
+   Nenhuma tela chama fetch diretamente: todo o acesso a dados passa por este
+   arquivo. Ele monta a requisição, envia o token do login no cabeçalho,
+   confere a resposta e devolve apenas o que a tela precisa.
 
-   Na Entrega 3, quando o backend e o banco relacional forem implementados,
-   somente o corpo das funcoes abaixo precisara ser alterado para consumir a
-   API. As telas continuam funcionando sem modificacao.
+   Na Entrega 2 este mesmo arquivo gravava no armazenamento local do
+   navegador. As funções mantiveram os nomes e passaram a consumir a API, de
+   modo que as telas mudaram pouco. A diferença é que agora elas devolvem
+   Promise: quem chama usa await.
    ========================================================================== */
 
 var Banco = (function () {
   'use strict';
 
-  var CHAVES = {
-    usuarios: 'sm_usuarios',
-    categorias: 'sm_categorias',
-    produtos: 'sm_produtos',
-    vendas: 'sm_vendas',
-    sessao: 'sm_sessao'
-  };
+  var CHAVE_TOKEN = 'sm_token';
+  var CHAVE_USUARIO = 'sm_usuario';
 
-  var FORMAS_PAGAMENTO = [
-    'Dinheiro', 'Cartão de débito', 'Cartão de crédito', 'PIX', 'Boleto'
-  ];
+  var FORMAS_PAGAMENTO = ['Dinheiro', 'Cartão de débito', 'Cartão de crédito', 'PIX', 'Boleto'];
 
-  /* ---------------------- utilitarios internos --------------------------- */
+  /* ------------------------------- sessão -------------------------------- */
 
-  function ler(chave) {
-    try {
-      return JSON.parse(localStorage.getItem(chave)) || [];
-    } catch (e) {
-      return [];
-    }
-  }
-
-  function gravar(chave, valor) {
-    localStorage.setItem(chave, JSON.stringify(valor));
-  }
-
-  function proximoId(lista) {
-    var maior = 0;
-    lista.forEach(function (r) { if (r.id > maior) { maior = r.id; } });
-    return maior + 1;
-  }
-
-  /* Resumo de senha. Nao e criptografia real: serve apenas para nao guardar
-     a senha em texto puro nesta etapa. O requisito RNF03 sera atendido no
-     backend da Entrega 3, com bcrypt. */
-  function cifrar(texto) {
-    var hash = 5381;
-    for (var i = 0; i < texto.length; i++) {
-      hash = ((hash << 5) + hash + texto.charCodeAt(i)) | 0;
-    }
-    return 'sm$' + Math.abs(hash).toString(16);
-  }
-
-  /* ---------------------------- tb_usuario ------------------------------- */
-
-  function listarUsuarios() {
-    return ler(CHAVES.usuarios);
-  }
-
-  /* RF01 - autenticacao por login e senha. */
-  function autenticar(login, senha) {
-    var alvo = String(login || '').trim().toLowerCase();
-    var achado = null;
-    listarUsuarios().forEach(function (u) {
-      if (u.login.toLowerCase() === alvo && u.senha === cifrar(senha)) { achado = u; }
-    });
-    return achado;
-  }
-
-  function abrirSessao(usuario, lembrar) {
-    var dados = {
-      id: usuario.id,
-      nome: usuario.nome,
-      login: usuario.login,
-      perfil: usuario.perfil,
-      lembrar: !!lembrar
-    };
-    gravar(CHAVES.sessao, dados);
-    return dados;
+  function token() {
+    try { return localStorage.getItem(CHAVE_TOKEN) || ''; } catch (e) { return ''; }
   }
 
   function sessaoAtual() {
+    try { return JSON.parse(localStorage.getItem(CHAVE_USUARIO)); } catch (e) { return null; }
+  }
+
+  function guardarSessao(dados) {
     try {
-      return JSON.parse(localStorage.getItem(CHAVES.sessao));
-    } catch (e) {
-      return null;
-    }
+      localStorage.setItem(CHAVE_TOKEN, dados.token);
+      localStorage.setItem(CHAVE_USUARIO, JSON.stringify(dados.usuario));
+    } catch (e) { /* navegador sem armazenamento disponível */ }
+    return dados.usuario;
   }
 
   function encerrarSessao() {
-    localStorage.removeItem(CHAVES.sessao);
+    try {
+      localStorage.removeItem(CHAVE_TOKEN);
+      localStorage.removeItem(CHAVE_USUARIO);
+    } catch (e) { /* nada a fazer */ }
   }
 
-  /* RNF05 - controle de acesso por perfil. */
+  /* RNF05 - a tela usa isto para esconder ações que só o administrador tem. */
   function ehAdministrador() {
     var s = sessaoAtual();
     return !!s && s.perfil === 'administrador';
   }
 
-  /* --------------------------- tb_categoria ------------------------------ */
+  /* --------------------------- erro de conexão --------------------------- */
 
-  function listarCategorias() {
-    return ler(CHAVES.categorias).sort(function (a, b) {
-      return a.nome.localeCompare(b.nome, 'pt-BR');
-    });
+  function ErroDeConexao() {
+    var e = new Error('Não foi possível falar com o servidor. Verifique se a API está no ar em '
+                      + Config.API + ' e tente novamente.');
+    e.conexao = true;
+    return e;
   }
 
-  /* RF11 - cadastro de categorias de produtos. */
-  function salvarCategoria(nome) {
-    var limpo = String(nome || '').trim();
-    if (!limpo) { return { ok: false, erro: 'Informe o nome da categoria.' }; }
+  /* -------------------------- chamada à API ------------------------------ */
 
-    var lista = ler(CHAVES.categorias);
-    var repetida = lista.some(function (c) {
-      return c.nome.toLowerCase() === limpo.toLowerCase();
-    });
-    if (repetida) { return { ok: false, erro: 'Já existe uma categoria com esse nome.' }; }
+  async function chamar(metodo, rota, corpo) {
+    var opcoes = { method: metodo, headers: {} };
 
-    lista.push({ id: proximoId(lista), nome: limpo });
-    gravar(CHAVES.categorias, lista);
-    return { ok: true };
-  }
-
-  function removerCategoria(id) {
-    var emUso = ler(CHAVES.produtos).some(function (p) { return p.idCategoria === id; });
-    if (emUso) {
-      return { ok: false, erro: 'Esta categoria está sendo usada por um ou mais produtos.' };
+    if (corpo !== undefined) {
+      opcoes.headers['Content-Type'] = 'application/json';
+      opcoes.body = JSON.stringify(corpo);
     }
-    gravar(CHAVES.categorias, ler(CHAVES.categorias).filter(function (c) { return c.id !== id; }));
-    return { ok: true };
+
+    var chave = token();
+    if (chave) { opcoes.headers.Authorization = 'Bearer ' + chave; }
+
+    var resposta;
+    try {
+      resposta = await fetch(Config.API + rota, opcoes);
+    } catch (e) {
+      throw ErroDeConexao();
+    }
+
+    if (resposta.status === 204) { return null; }
+
+    var dados = null;
+    try { dados = await resposta.json(); } catch (e) { dados = null; }
+
+    if (!resposta.ok) {
+      /* Token expirado ou inválido: derruba a sessão e volta para o login. */
+      if (resposta.status === 401 && rota !== '/auth/login') {
+        encerrarSessao();
+        window.location.replace('index.html');
+      }
+      throw new Error((dados && dados.mensagem) || 'Não foi possível concluir a operação.');
+    }
+
+    return dados;
   }
 
-  function nomeCategoria(id) {
-    var nome = 'Sem categoria';
-    listarCategorias().forEach(function (c) { if (c.id === id) { nome = c.nome; } });
-    return nome;
+  /* ------------------------------- RF01 ---------------------------------- */
+
+  async function autenticar(login, senha) {
+    var dados = await chamar('POST', '/auth/login', { login: login, senha: senha });
+    return guardarSessao(dados);
   }
 
-  /* ---------------------------- tb_produto ------------------------------- */
+  /* Confere no servidor se o token guardado ainda vale. */
+  async function conferirSessao() {
+    if (!token()) { return null; }
+    var dados = await chamar('GET', '/auth/perfil');
+    return dados ? dados.usuario : null;
+  }
 
-  /* RF04 - consulta de produtos com busca por nome e filtro por categoria. */
-  function listarProdutos(filtro) {
+  /* ------------------------------- RF11 ---------------------------------- */
+
+  async function listarCategorias() {
+    var dados = await chamar('GET', '/categorias');
+    return dados.categorias;
+  }
+
+  async function salvarCategoria(nome, id) {
+    if (id) { return (await chamar('PUT', '/categorias/' + id, { nome: nome })).categoria; }
+    return (await chamar('POST', '/categorias', { nome: nome })).categoria;
+  }
+
+  async function removerCategoria(id) {
+    await chamar('DELETE', '/categorias/' + id);
+  }
+
+  /* --------------------------- RF02, RF03, RF04 -------------------------- */
+
+  async function listarProdutos(filtro) {
     filtro = filtro || {};
-    var termo = String(filtro.termo || '').trim().toLowerCase();
+    var busca = [];
+    if (filtro.termo) { busca.push('busca=' + encodeURIComponent(filtro.termo)); }
+    if (filtro.idCategoria) { busca.push('categoriaId=' + filtro.idCategoria); }
+    if (filtro.somenteAlerta) { busca.push('alerta=true'); }
 
-    return ler(CHAVES.produtos)
-      .filter(function (p) {
-        if (termo && p.nome.toLowerCase().indexOf(termo) === -1) { return false; }
-        if (filtro.idCategoria && p.idCategoria !== filtro.idCategoria) { return false; }
-        if (filtro.somenteAlerta && p.estoque > p.estoqueMinimo) { return false; }
-        return true;
-      })
-      .sort(function (a, b) { return a.nome.localeCompare(b.nome, 'pt-BR'); });
+    var dados = await chamar('GET', '/produtos' + (busca.length ? '?' + busca.join('&') : ''));
+    return dados.produtos;
   }
 
-  function buscarProduto(id) {
-    var achado = null;
-    ler(CHAVES.produtos).forEach(function (p) { if (p.id === id) { achado = p; } });
-    return achado;
+  async function buscarProduto(id) {
+    var dados = await chamar('GET', '/produtos/' + id);
+    return dados.produto;
   }
 
-  /* RF02 e RF03 - cadastro, edicao e exclusao de produtos. */
-  function salvarProduto(dados) {
-    var nome = String(dados.nome || '').trim();
-    var preco = Number(dados.preco);
-    var estoque = Number(dados.estoque);
-    var minimo = Number(dados.estoqueMinimo);
-
-    if (!nome) { return { ok: false, erro: 'Informe o nome do produto.' }; }
-    if (!dados.idCategoria) { return { ok: false, erro: 'Selecione a categoria do produto.' }; }
-    if (!(preco > 0)) { return { ok: false, erro: 'O preço de venda deve ser maior que zero.' }; }
-    if (!(estoque >= 0) || estoque % 1 !== 0) {
-      return { ok: false, erro: 'A quantidade em estoque deve ser um número inteiro.' };
-    }
-    if (!(minimo >= 0) || minimo % 1 !== 0) {
-      return { ok: false, erro: 'O estoque mínimo deve ser um número inteiro.' };
-    }
-
-    var lista = ler(CHAVES.produtos);
-    var repetido = lista.some(function (p) {
-      return p.nome.toLowerCase() === nome.toLowerCase() && p.id !== dados.id;
-    });
-    if (repetido) { return { ok: false, erro: 'Já existe um produto cadastrado com esse nome.' }; }
-
-    if (dados.id) {
-      lista = lista.map(function (p) {
-        if (p.id !== dados.id) { return p; }
-        return {
-          id: p.id, nome: nome, idCategoria: dados.idCategoria,
-          preco: preco, estoque: estoque, estoqueMinimo: minimo,
-          criadoEm: p.criadoEm
-        };
-      });
-    } else {
-      lista.push({
-        id: proximoId(lista), nome: nome, idCategoria: dados.idCategoria,
-        preco: preco, estoque: estoque, estoqueMinimo: minimo,
-        criadoEm: new Date().toISOString()
-      });
-    }
-
-    gravar(CHAVES.produtos, lista);
-    return { ok: true };
+  async function salvarProduto(dados) {
+    var corpo = {
+      nome: dados.nome,
+      preco: dados.preco,
+      estoque: dados.estoque,
+      estoqueMinimo: dados.estoqueMinimo,
+      idCategoria: dados.idCategoria
+    };
+    if (dados.id) { return (await chamar('PUT', '/produtos/' + dados.id, corpo)).produto; }
+    return (await chamar('POST', '/produtos', corpo)).produto;
   }
 
-  function removerProduto(id) {
-    if (!ehAdministrador()) {
-      return { ok: false, erro: 'Somente o perfil administrador pode excluir produtos.' };
-    }
-    gravar(CHAVES.produtos, ler(CHAVES.produtos).filter(function (p) { return p.id !== id; }));
-    return { ok: true };
+  async function removerProduto(id) {
+    await chamar('DELETE', '/produtos/' + id);
   }
 
-  /* RF08 - produtos que atingiram a quantidade minima em estoque. */
-  function produtosEmAlerta() {
-    return listarProdutos({ somenteAlerta: true }).sort(function (a, b) {
-      return (a.estoque - a.estoqueMinimo) - (b.estoque - b.estoqueMinimo);
-    });
+  /* ------------------------------- RF08 ---------------------------------- */
+
+  async function produtosEmAlerta() {
+    var dados = await chamar('GET', '/produtos/alertas');
+    return dados.produtos;
   }
 
-  /* ------------------- tb_venda e tb_item_venda -------------------------- */
+  /* --------------------- RF05, RF06, RF07, RF10, RNF06 ------------------- */
 
-  function listarVendas() {
-    return ler(CHAVES.vendas).sort(function (a, b) {
-      return new Date(b.data) - new Date(a.data);
-    });
+  async function proximoNumeroVenda() {
+    var dados = await chamar('GET', '/vendas/proxima');
+    return dados.numero;
   }
 
-  /* RF05, RF06, RF07 e RNF06 - registro da venda, calculo do total e baixa
-     automatica no estoque, sem permitir quantidade acima do disponivel. */
-  function registrarVenda(itens, formaPagamento) {
-    if (!itens || !itens.length) {
-      return { ok: false, erro: 'Adicione ao menos um produto à venda.' };
-    }
-    if (!formaPagamento) {
-      return { ok: false, erro: 'Selecione a forma de pagamento.' };
-    }
-
-    var produtos = ler(CHAVES.produtos);
-    var erro = null;
-    var total = 0;
-    var registrados = [];
-
-    itens.forEach(function (item) {
-      var produto = null;
-      produtos.forEach(function (p) { if (p.id === item.idProduto) { produto = p; } });
-
-      if (!produto) { erro = 'Produto não encontrado no estoque.'; return; }
-      if (item.quantidade < 1) { erro = 'A quantidade deve ser de ao menos uma unidade.'; return; }
-      if (item.quantidade > produto.estoque) {
-        erro = 'Estoque insuficiente para ' + produto.nome + ': restam ' +
-               produto.estoque + ' unidade(s).';
-        return;
-      }
-
-      var subtotal = produto.preco * item.quantidade;
-      total += subtotal;
-      registrados.push({
-        idProduto: produto.id,
-        nome: produto.nome,
-        precoUnitario: produto.preco,
-        quantidade: item.quantidade,
-        subtotal: subtotal
-      });
-    });
-
-    if (erro) { return { ok: false, erro: erro }; }
-
-    /* baixa automatica no estoque (RF06) */
-    produtos = produtos.map(function (p) {
-      var vendido = 0;
-      registrados.forEach(function (i) { if (i.idProduto === p.id) { vendido = i.quantidade; } });
-      return vendido ? Object.assign({}, p, { estoque: p.estoque - vendido }) : p;
-    });
-    gravar(CHAVES.produtos, produtos);
-
-    var vendas = ler(CHAVES.vendas);
-    var sessao = sessaoAtual() || {};
-    var venda = {
-      id: proximoId(vendas),
-      numero: 1000 + proximoId(vendas),
-      data: new Date().toISOString(),
-      total: Math.round(total * 100) / 100,
+  async function registrarVenda(itens, formaPagamento) {
+    var dados = await chamar('POST', '/vendas', {
       formaPagamento: formaPagamento,
-      idUsuario: sessao.id || null,
-      operador: sessao.nome || 'Operador',
-      itens: registrados
-    };
-    vendas.push(venda);
-    gravar(CHAVES.vendas, vendas);
-
-    return { ok: true, venda: venda };
-  }
-
-  function proximoNumeroVenda() {
-    return 1000 + proximoId(ler(CHAVES.vendas));
-  }
-
-  /* ----------------------- consultas agregadas --------------------------- */
-
-  function mesmoDia(a, b) {
-    return a.getFullYear() === b.getFullYear() &&
-           a.getMonth() === b.getMonth() &&
-           a.getDate() === b.getDate();
-  }
-
-  function vendasDoDia() {
-    var hoje = new Date();
-    return listarVendas().filter(function (v) { return mesmoDia(new Date(v.data), hoje); });
-  }
-
-  function vendasNoPeriodo(inicio, fim) {
-    return listarVendas().filter(function (v) {
-      var d = new Date(v.data);
-      return d >= inicio && d <= fim;
+      itens: itens.map(function (i) {
+        return { idProduto: i.idProduto, quantidade: i.quantidade };
+      })
     });
+    return dados.venda;
   }
 
-  /* Indicadores do dashboard (RF09). */
-  function resumoDashboard() {
-    var doDia = vendasDoDia();
-    var receita = doDia.reduce(function (s, v) { return s + v.total; }, 0);
-    return {
-      produtos: ler(CHAVES.produtos).length,
-      vendasHoje: doDia.length,
-      receitaHoje: receita,
-      emAlerta: produtosEmAlerta().length
-    };
+  async function listarVendas(limite) {
+    var dados = await chamar('GET', '/vendas?limite=' + (limite || 30));
+    return dados.vendas;
   }
 
-  /* RF09 e RF10 - relatorio de vendas por periodo. */
-  function relatorio(periodo) {
-    var fim = new Date();
-    var inicio = new Date();
-    inicio.setHours(0, 0, 0, 0);
+  /* ---------------------------- RF08 e RF09 ------------------------------ */
 
-    if (periodo === 'semana') { inicio.setDate(inicio.getDate() - 6); }
-    if (periodo === 'mes') { inicio.setDate(1); }
-
-    var vendas = vendasNoPeriodo(inicio, fim);
-    var faturamento = vendas.reduce(function (s, v) { return s + v.total; }, 0);
-
-    /* serie diaria para o grafico de barras */
-    var dias = [];
-    var cursor = new Date(inicio);
-    while (cursor <= fim) {
-      var doDia = vendas.filter(function (v) { return mesmoDia(new Date(v.data), cursor); });
-      dias.push({
-        data: new Date(cursor),
-        valor: doDia.reduce(function (s, v) { return s + v.total; }, 0)
-      });
-      cursor.setDate(cursor.getDate() + 1);
-    }
-
-    /* ranking de produtos mais vendidos */
-    var mapa = {};
-    vendas.forEach(function (v) {
-      v.itens.forEach(function (i) {
-        mapa[i.nome] = (mapa[i.nome] || 0) + i.quantidade;
-      });
-    });
-    var maisVendidos = Object.keys(mapa)
-      .map(function (nome) { return { nome: nome, quantidade: mapa[nome] }; })
-      .sort(function (a, b) { return b.quantidade - a.quantidade; })
-      .slice(0, 5);
-
-    return {
-      inicio: inicio,
-      fim: fim,
-      vendas: vendas,
-      faturamento: faturamento,
-      quantidade: vendas.length,
-      ticketMedio: vendas.length ? faturamento / vendas.length : 0,
-      dias: dias,
-      maisVendidos: maisVendidos
-    };
+  async function resumoDashboard() {
+    return await chamar('GET', '/resumo');
   }
 
-  /* ------------------- carga inicial de demonstracao --------------------- */
-
-  /* Cria os usuarios de acesso e um estoque de exemplo na primeira execucao,
-     para que as telas nao apareçam vazias durante a apresentacao. */
-  function semear() {
-    if (!ler(CHAVES.usuarios).length) {
-      gravar(CHAVES.usuarios, [
-        { id: 1, nome: 'Matheus Lima Avelino Barros', login: 'matheus.barros',
-          senha: cifrar('admin123'), perfil: 'administrador' },
-        { id: 2, nome: 'Mariana Gomes', login: 'mariana.gomes',
-          senha: cifrar('venda123'), perfil: 'operador' }
-      ]);
-    }
-
-    if (!ler(CHAVES.categorias).length) {
-      gravar(CHAVES.categorias, [
-        { id: 1, nome: 'Eletrônicos' },
-        { id: 2, nome: 'Acessórios' },
-        { id: 3, nome: 'Cabos' },
-        { id: 4, nome: 'Periféricos' }
-      ]);
-    }
-
-    if (!ler(CHAVES.produtos).length) {
-      gravar(CHAVES.produtos, [
-        { id: 1, nome: 'Notebook Dell Inspiron 15', idCategoria: 1, preco: 3500.00, estoque: 15, estoqueMinimo: 5 },
-        { id: 2, nome: 'Mouse Logitech M170', idCategoria: 2, preco: 120.00, estoque: 45, estoqueMinimo: 10 },
-        { id: 3, nome: 'Teclado Mecânico RGB', idCategoria: 2, preco: 450.00, estoque: 8, estoqueMinimo: 10 },
-        { id: 4, nome: 'Monitor LG 24 polegadas', idCategoria: 1, preco: 899.00, estoque: 12, estoqueMinimo: 4 },
-        { id: 5, nome: 'Cabo HDMI 2m', idCategoria: 3, preco: 39.90, estoque: 6, estoqueMinimo: 15 },
-        { id: 6, nome: 'Webcam Full HD', idCategoria: 4, preco: 289.00, estoque: 8, estoqueMinimo: 8 },
-        { id: 7, nome: 'Headset Gamer HyperX', idCategoria: 2, preco: 320.00, estoque: 22, estoqueMinimo: 5 },
-        { id: 8, nome: 'Impressora Multifuncional', idCategoria: 1, preco: 1150.00, estoque: 4, estoqueMinimo: 2 }
-      ]);
-    }
-
-    if (!ler(CHAVES.vendas).length) {
-      semearVendas();
-    }
-  }
-
-  /* Gera um historico de vendas dos ultimos 30 dias para que o dashboard e os
-     relatorios tenham dados desde a primeira execucao. */
-  function semearVendas() {
-    var produtos = ler(CHAVES.produtos);
-    var vendas = [];
-    var numero = 1000;
-
-    for (var d = 29; d >= 0; d--) {
-      var quantasVendas = 1 + Math.floor(((d * 7 + 3) % 5));
-      for (var v = 0; v < quantasVendas; v++) {
-        var data = new Date();
-        data.setDate(data.getDate() - d);
-        data.setHours(9 + ((v * 3) % 9), (v * 17) % 60, 0, 0);
-
-        var itens = [];
-        var total = 0;
-        var quantosItens = 1 + ((d + v) % 3);
-        for (var i = 0; i < quantosItens; i++) {
-          var p = produtos[(d + v + i * 3) % produtos.length];
-          if (itens.some(function (it) { return it.idProduto === p.id; })) { continue; }
-          var qt = 1 + ((d + i) % 3);
-          var sub = p.preco * qt;
-          total += sub;
-          itens.push({ idProduto: p.id, nome: p.nome, precoUnitario: p.preco,
-                       quantidade: qt, subtotal: sub });
-        }
-
-        numero++;
-        vendas.push({
-          id: vendas.length + 1,
-          numero: numero,
-          data: data.toISOString(),
-          total: Math.round(total * 100) / 100,
-          formaPagamento: FORMAS_PAGAMENTO[(d + v) % FORMAS_PAGAMENTO.length],
-          idUsuario: ((d + v) % 2) + 1,
-          operador: ((d + v) % 2) === 0 ? 'Matheus Lima Avelino Barros' : 'Mariana Gomes',
-          itens: itens
-        });
-      }
-    }
-
-    gravar(CHAVES.vendas, vendas);
+  async function relatorio(periodo) {
+    return await chamar('GET', '/relatorios?periodo=' + (periodo || 'mes'));
   }
 
   /* ------------------------------ interface ------------------------------ */
   return {
     FORMAS_PAGAMENTO: FORMAS_PAGAMENTO,
     autenticar: autenticar,
-    abrirSessao: abrirSessao,
+    conferirSessao: conferirSessao,
     sessaoAtual: sessaoAtual,
     encerrarSessao: encerrarSessao,
     ehAdministrador: ehAdministrador,
     listarCategorias: listarCategorias,
     salvarCategoria: salvarCategoria,
     removerCategoria: removerCategoria,
-    nomeCategoria: nomeCategoria,
     listarProdutos: listarProdutos,
     buscarProduto: buscarProduto,
     salvarProduto: salvarProduto,
     removerProduto: removerProduto,
     produtosEmAlerta: produtosEmAlerta,
-    listarVendas: listarVendas,
-    registrarVenda: registrarVenda,
     proximoNumeroVenda: proximoNumeroVenda,
-    vendasDoDia: vendasDoDia,
+    registrarVenda: registrarVenda,
+    listarVendas: listarVendas,
     resumoDashboard: resumoDashboard,
-    relatorio: relatorio,
-    semear: semear
+    relatorio: relatorio
   };
 })();

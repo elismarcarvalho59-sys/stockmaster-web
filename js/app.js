@@ -105,11 +105,36 @@ var App = (function () {
     }
   }
 
-  /* Prepara qualquer pagina interna: garante a carga inicial, bloqueia o
-     acesso sem sessao aberta e monta o cabecalho e as abas. */
-  function iniciar(paginaAtiva) {
-    Banco.semear();
+  /* ------------------- avisos de carregamento e de erro ------------------ */
 
+  /* Mostra que a tela está esperando a resposta da API (RNF04). */
+  function carregando(alvo, texto) {
+    if (!alvo) { return; }
+    alvo.innerHTML = '<p class="vazio">' + escapar(texto || 'Carregando…') + '</p>';
+  }
+
+  /* Mostra, na própria tela, o motivo de a API não ter respondido. */
+  function erro(alvo, e) {
+    var mensagem = (e && e.message) || 'Não foi possível carregar os dados.';
+    if (!alvo) { return; }
+    alvo.innerHTML = '<div class="msg-erro" role="alert">' + escapar(mensagem) + '</div>';
+  }
+
+  /* Executa a chamada à API mostrando o aviso de carregamento no lugar certo
+     e, se falhar, trocando o aviso pela mensagem de erro. */
+  async function comAviso(alvo, operacao, textoCarregando) {
+    carregando(alvo, textoCarregando);
+    try {
+      return await operacao();
+    } catch (e) {
+      erro(alvo, e);
+      throw e;
+    }
+  }
+
+  /* Prepara qualquer página interna: confere a sessão no servidor, bloqueia o
+     acesso sem token válido e monta o cabeçalho e as abas. */
+  async function iniciar(paginaAtiva) {
     var sessao = Banco.sessaoAtual();
     if (!sessao) {
       window.location.replace('index.html');
@@ -118,6 +143,16 @@ var App = (function () {
 
     montarMarca(document.getElementById('linha-marca'));
     montarAbas(paginaAtiva);
+
+    /* Confere no servidor se o token continua válido. Se a API estiver fora
+       do ar, a tela segue e cada seção mostra o próprio aviso de erro. */
+    try {
+      var confirmado = await Banco.conferirSessao();
+      if (confirmado) { return confirmado; }
+    } catch (e) {
+      if (!e.conexao) { return null; }
+    }
+
     return sessao;
   }
 
@@ -131,6 +166,9 @@ var App = (function () {
     escapar: escapar,
     montarAbas: montarAbas,
     montarMarca: montarMarca,
+    carregando: carregando,
+    erro: erro,
+    comAviso: comAviso,
     iniciar: iniciar
   };
 })();

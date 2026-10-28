@@ -1,13 +1,14 @@
 /* ==========================================================================
    login.js - Tela de entrada no sistema (RF01)
+   --------------------------------------------------------------------------
+   Envia login e senha para a API. Quando a resposta é positiva, o token
+   devolvido fica guardado e passa a ser enviado nas chamadas seguintes.
    ========================================================================== */
 
 (function () {
   'use strict';
 
-  Banco.semear();
-
-  /* Quem ja tem sessao aberta vai direto para o dashboard. */
+  /* Quem já tem sessão aberta vai direto para o dashboard. */
   if (Banco.sessaoAtual()) {
     window.location.replace('dashboard.html');
     return;
@@ -16,8 +17,9 @@
   var formulario = document.getElementById('form-login');
   var campoLogin = document.getElementById('login');
   var campoSenha = document.getElementById('senha');
-  var campoLembrar = document.getElementById('lembrar');
   var caixaErro = document.getElementById('erro');
+  var botao = formulario.querySelector('button[type=submit]');
+  var textoBotao = botao.innerHTML;
 
   function mostrarErro(mensagem) {
     caixaErro.textContent = mensagem;
@@ -32,10 +34,15 @@
     campoSenha.classList.remove('erro');
   }
 
+  function ocupado(sim) {
+    botao.disabled = sim;
+    botao.innerHTML = sim ? 'Entrando…' : textoBotao;
+  }
+
   campoLogin.addEventListener('input', limparErro);
   campoSenha.addEventListener('input', limparErro);
 
-  formulario.addEventListener('submit', function (evento) {
+  formulario.addEventListener('submit', async function (evento) {
     evento.preventDefault();
     limparErro();
 
@@ -47,16 +54,16 @@
       return;
     }
 
-    var usuario = Banco.autenticar(login, senha);
-    if (!usuario) {
-      mostrarErro('Login ou senha incorretos. Confira os dados e tente novamente.');
+    ocupado(true);
+    try {
+      await Banco.autenticar(login, senha);
+      window.location.href = 'dashboard.html';
+    } catch (e) {
+      mostrarErro(e.message || 'Não foi possível entrar. Tente novamente.');
       campoSenha.value = '';
       campoSenha.focus();
-      return;
+      ocupado(false);
     }
-
-    Banco.abrirSessao(usuario, campoLembrar.checked);
-    window.location.href = 'dashboard.html';
   });
 
   campoLogin.focus();

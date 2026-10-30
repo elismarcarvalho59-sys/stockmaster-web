@@ -1,16 +1,15 @@
 /* ==========================================================================
-   estoque.js - Consulta, edicao e exclusao de produtos
+   estoque.js - Consulta, edição e exclusão de produtos
    Atende RF03 (editar e excluir), RF04 (buscar e filtrar), RF08 (alerta de
-   estoque baixo) e RF11 (cadastro de categorias).
+   estoque baixo), RF11 (cadastro de categorias) e RNF05 (exclusão restrita
+   ao administrador). Todos os dados vêm da API.
    ========================================================================== */
 
 (function () {
   'use strict';
 
-  var sessao = App.iniciar('estoque');
-  if (!sessao) { return; }
-
   var filtro = { termo: '', idCategoria: null };
+  var categorias = [];
 
   var campoBusca = document.getElementById('busca');
   var areaFiltros = document.getElementById('filtros');
@@ -30,15 +29,7 @@
     areaAviso.textContent = texto;
     areaAviso.classList.remove('oculto');
     clearTimeout(temporizador);
-    temporizador = setTimeout(function () { areaAviso.classList.add('oculto'); }, 4000);
-  }
-
-  /* ------------------------------ subtitulo ------------------------------ */
-  function atualizarSubtitulo() {
-    var total = Banco.listarProdutos().length;
-    var alerta = Banco.produtosEmAlerta().length;
-    subtitulo.textContent = total + (total === 1 ? ' produto' : ' produtos') +
-      (alerta ? ' · ' + alerta + ' com estoque baixo' : '');
+    temporizador = setTimeout(function () { areaAviso.classList.add('oculto'); }, 5000);
   }
 
   /* ------------------------- filtros de categoria ------------------------ */
@@ -46,7 +37,7 @@
     var chips = ['<button class="chip' + (filtro.idCategoria === null ? ' on' : '') +
                  '" data-categoria="">Todas</button>'];
 
-    Banco.listarCategorias().forEach(function (c) {
+    categorias.forEach(function (c) {
       chips.push('<button class="chip' + (filtro.idCategoria === c.id ? ' on' : '') +
                  '" data-categoria="' + c.id + '">' + App.escapar(c.nome) + '</button>');
     });
@@ -63,9 +54,25 @@
     });
   }
 
+  async function carregarCategorias() {
+    categorias = await Banco.listarCategorias();
+    montarFiltros();
+  }
+
   /* --------------------------- lista de produtos ------------------------- */
-  function montarLista() {
-    var produtos = Banco.listarProdutos(filtro);
+  async function montarLista() {
+    App.carregando(areaLista, 'Carregando os produtos…');
+
+    var produtos;
+    try {
+      produtos = await Banco.listarProdutos(filtro);
+    } catch (e) {
+      App.erro(areaLista, e);
+      subtitulo.textContent = 'não foi possível carregar';
+      return;
+    }
+
+    atualizarSubtitulo(produtos);
 
     if (!produtos.length) {
       areaLista.innerHTML = '<p class="vazio">Nenhum produto encontrado com esses critérios.<br>' +
@@ -74,7 +81,7 @@
     }
 
     areaLista.innerHTML = produtos.map(function (p) {
-      var baixo = p.estoque <= p.estoqueMinimo;
+      var baixo = p.emAlerta === 1;
       var estoque = baixo
         ? '<div class="est baixo">Estoque: ' + p.estoque + ' un. · abaixo do mínimo</div>'
         : '<div class="est">Estoque: <b>' + p.estoque + '</b> un.</div>';
@@ -83,7 +90,7 @@
                '<div class="item">' +
                  '<div class="txt">' +
                    '<div class="nome">' + App.escapar(p.nome) + '</div>' +
-                   '<div class="cat">' + App.escapar(Banco.nomeCategoria(p.idCategoria)) + '</div>' +
+                   '<div class="cat">' + App.escapar(p.categoria) + '</div>' +
                    estoque +
                  '</div>' +
                  '<div style="text-align:right">' +
@@ -107,18 +114,24 @@
 
     areaLista.querySelectorAll('[data-excluir]').forEach(function (botao) {
       botao.addEventListener('click', function () {
-        excluir(Number(botao.getAttribute('data-excluir')));
+        excluir(Number(botao.getAttribute('data-excluir')),
+                produtos.find(function (p) { return p.id === Number(botao.getAttribute('data-excluir')); }));
       });
     });
   }
 
-  /* ---------------------------- exclusao (RF03) -------------------------- */
-  /* A confirmacao usa uma segunda conferencia no proprio botao para nao
-     depender de janelas do navegador. */
+  function atualizarSubtitulo(produtos) {
+    var alerta = produtos.filter(function (p) { return p.emAlerta === 1; }).length;
+    subtitulo.textContent = produtos.length + (produtos.length === 1 ? ' produto' : ' produtos') +
+      (alerta ? ' · ' + alerta + ' com estoque baixo' : '');
+  }
+
+  /* ---------------------------- exclusão (RF03) -------------------------- */
+  /* A confirmação é feita em duas etapas no próprio botão, para não depender
+     de janelas do navegador. */
   var aguardando = null;
 
-  function excluir(id) {
-    var produto = Banco.buscarProduto(id);
+  async function excluir(id, produto) {
     if (!produto) { return; }
 
     if (aguardando !== id) {
@@ -130,33 +143,37 @@
     }
 
     aguardando = null;
-    var resultado = Banco.removerProduto(id);
-    if (!resultado.ok) {
-      avisar(resultado.erro);
-      return;
+    try {
+      await Banco.removerProduto(id);
+      avisar('Produto "' + produto.nome + '" excluído do estoque.');
+      await montarLista();
+    } catch (e) {
+      avisar(e.message);
     }
-
-    avisar('Produto "' + produto.nome + '" excluído do estoque.');
-    atualizarSubtitulo();
-    montarFiltros();
-    montarLista();
   }
 
   /* -------------------------- categorias (RF11) -------------------------- */
-  function montarCategorias() {
-    var categorias = Banco.listarCategorias();
+  async function montarCategorias() {
+    App.carregando(listaCategorias, 'Carregando…');
+
+    try {
+      categorias = await Banco.listarCategorias();
+    } catch (e) {
+      App.erro(listaCategorias, e);
+      return;
+    }
 
     if (!categorias.length) {
       listaCategorias.innerHTML = '<p class="vazio">Nenhuma categoria cadastrada.</p>';
+      montarFiltros();
       return;
     }
 
     listaCategorias.innerHTML = categorias.map(function (c) {
-      var quantos = Banco.listarProdutos({ idCategoria: c.id }).length;
       return '<div class="linha-reg">' +
                '<div>' +
                  '<div class="n">' + App.escapar(c.nome) + '</div>' +
-                 '<div class="sub">' + quantos + (quantos === 1 ? ' produto' : ' produtos') + '</div>' +
+                 '<div class="sub">' + c.produtos + (c.produtos === 1 ? ' produto' : ' produtos') + '</div>' +
                '</div>' +
                '<button class="excluir" data-remover="' + c.id + '" ' +
                  'aria-label="Remover categoria ' + App.escapar(c.nome) + '">' +
@@ -165,26 +182,28 @@
     }).join('');
 
     listaCategorias.querySelectorAll('[data-remover]').forEach(function (botao) {
-      botao.addEventListener('click', function () {
-        var resultado = Banco.removerCategoria(Number(botao.getAttribute('data-remover')));
-        if (!resultado.ok) {
-          erroCategoria.textContent = resultado.erro;
+      botao.addEventListener('click', async function () {
+        try {
+          await Banco.removerCategoria(Number(botao.getAttribute('data-remover')));
+          erroCategoria.classList.add('oculto');
+          await montarCategorias();
+          await montarLista();
+        } catch (e) {
+          erroCategoria.textContent = e.message;
           erroCategoria.classList.remove('oculto');
-          return;
         }
-        erroCategoria.classList.add('oculto');
-        montarCategorias();
-        montarFiltros();
       });
     });
+
+    montarFiltros();
   }
 
-  function abrirModal() {
+  async function abrirModal() {
     erroCategoria.classList.add('oculto');
     campoCategoria.value = '';
-    montarCategorias();
     modal.classList.remove('oculto');
     campoCategoria.focus();
+    await montarCategorias();
   }
 
   function fecharModal() {
@@ -197,29 +216,39 @@
     if (evento.target === modal) { fecharModal(); }
   });
 
-  formCategoria.addEventListener('submit', function (evento) {
+  formCategoria.addEventListener('submit', async function (evento) {
     evento.preventDefault();
-    var resultado = Banco.salvarCategoria(campoCategoria.value);
 
-    if (!resultado.ok) {
-      erroCategoria.textContent = resultado.erro;
+    try {
+      await Banco.salvarCategoria(campoCategoria.value.trim());
+      erroCategoria.classList.add('oculto');
+      campoCategoria.value = '';
+      await montarCategorias();
+    } catch (e) {
+      erroCategoria.textContent = e.message;
       erroCategoria.classList.remove('oculto');
-      return;
     }
-
-    erroCategoria.classList.add('oculto');
-    campoCategoria.value = '';
-    montarCategorias();
-    montarFiltros();
   });
 
   /* ------------------------------- busca --------------------------------- */
+  /* Espera o usuário parar de digitar antes de consultar a API. */
+  var esperaBusca = null;
   campoBusca.addEventListener('input', function () {
     filtro.termo = campoBusca.value;
-    montarLista();
+    clearTimeout(esperaBusca);
+    esperaBusca = setTimeout(montarLista, 300);
   });
 
-  atualizarSubtitulo();
-  montarFiltros();
-  montarLista();
+  /* ------------------------------- início -------------------------------- */
+  (async function () {
+    var sessao = await App.iniciar('estoque');
+    if (!sessao) { return; }
+
+    try {
+      await carregarCategorias();
+    } catch (e) {
+      areaFiltros.innerHTML = '';
+    }
+    await montarLista();
+  })();
 })();

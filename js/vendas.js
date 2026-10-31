@@ -1,18 +1,18 @@
 /* ==========================================================================
-   vendas.js - Registro de vendas e historico
-   Atende RF05 (venda com um ou mais produtos), RF06 (baixa automatica no
-   estoque), RF07 (calculo automatico do total), RF10 (consulta do historico)
-   e RNF06 (bloqueio de venda acima do estoque disponivel).
+   vendas.js - Registro de vendas e histórico
+   Atende RF05 (venda com um ou mais produtos), RF06 (baixa automática no
+   estoque), RF07 (total calculado), RF10 (consulta do histórico) e RNF06
+   (bloqueio de venda acima do estoque disponível).
+
+   O preço e o total exibidos na tela são sempre os que vieram da API: quem
+   fecha a conta é o servidor, não o navegador.
    ========================================================================== */
 
 (function () {
   'use strict';
 
-  var sessao = App.iniciar('vendas');
-  if (!sessao) { return; }
-
-  /* carrinho da venda em andamento: { idProduto, quantidade } */
-  var carrinho = [];
+  var carrinho = [];        /* { idProduto, quantidade } */
+  var produtos = [];        /* cópia dos produtos carregados da API */
   var termo = '';
 
   var areaDisponiveis = document.getElementById('disponiveis');
@@ -32,17 +32,19 @@
   var chipNova = document.getElementById('chip-nova');
   var chipHistorico = document.getElementById('chip-historico');
 
-  /* ----------------------------- utilitarios ----------------------------- */
+  /* ----------------------------- utilitários ----------------------------- */
+
+  function produtoPorId(id) {
+    return produtos.find(function (p) { return p.id === id; }) || null;
+  }
 
   function noCarrinho(idProduto) {
-    var achado = null;
-    carrinho.forEach(function (i) { if (i.idProduto === idProduto) { achado = i; } });
-    return achado;
+    return carrinho.find(function (i) { return i.idProduto === idProduto; }) || null;
   }
 
   function totalCarrinho() {
     return carrinho.reduce(function (soma, item) {
-      var p = Banco.buscarProduto(item.idProduto);
+      var p = produtoPorId(item.idProduto);
       return soma + (p ? p.preco * item.quantidade : 0);
     }, 0);
   }
@@ -58,10 +60,15 @@
     caixaSucesso.classList.add('oculto');
   }
 
-  /* ------------------------------ cabecalho ------------------------------ */
-  function atualizarSubtitulo() {
-    document.getElementById('subtitulo').textContent =
-      'Venda #' + Banco.proximoNumeroVenda() + ' · operador(a) ' + sessao.nome;
+  /* ------------------------------ cabeçalho ------------------------------ */
+  async function atualizarSubtitulo(sessao) {
+    var alvo = document.getElementById('subtitulo');
+    try {
+      var numero = await Banco.proximoNumeroVenda();
+      alvo.textContent = 'Venda #' + numero + ' · operador(a) ' + sessao.nome;
+    } catch (e) {
+      alvo.textContent = 'operador(a) ' + sessao.nome;
+    }
   }
 
   /* -------------------- formas de pagamento (RF05) ----------------------- */
@@ -76,10 +83,20 @@
     atualizarBotao();
   });
 
-  /* ----------------------- produtos disponiveis -------------------------- */
-  function montarDisponiveis() {
-    var produtos = Banco.listarProdutos({ termo: termo });
+  /* ----------------------- produtos disponíveis -------------------------- */
+  async function carregarProdutos() {
+    App.carregando(areaDisponiveis, 'Carregando os produtos…');
+    try {
+      produtos = await Banco.listarProdutos({ termo: termo });
+    } catch (e) {
+      App.erro(areaDisponiveis, e);
+      produtos = [];
+      return false;
+    }
+    return true;
+  }
 
+  function montarDisponiveis() {
     if (!produtos.length) {
       areaDisponiveis.innerHTML = '<p class="vazio">Nenhum produto encontrado.</p>';
       return;
@@ -121,7 +138,7 @@
     }
 
     areaItens.innerHTML = carrinho.map(function (item) {
-      var p = Banco.buscarProduto(item.idProduto);
+      var p = produtoPorId(item.idProduto);
       if (!p) { return ''; }
 
       return '<div class="linha-reg">' +
@@ -154,7 +171,7 @@
     });
   }
 
-  /* ------------------------ total e botao (RF07) ------------------------- */
+  /* ------------------------ total e botão (RF07) ------------------------- */
   function atualizarTotal() {
     rotuloTotal.textContent = App.moeda(totalCarrinho());
   }
@@ -174,20 +191,21 @@
   function adicionar(idProduto) {
     limparMensagens();
 
-    var produto = Banco.buscarProduto(idProduto);
+    var produto = produtoPorId(idProduto);
     if (!produto) { return; }
 
     var item = noCarrinho(idProduto);
     var quantidade = item ? item.quantidade + 1 : 1;
 
-    /* RNF06: nao permite ultrapassar o estoque disponivel. */
+    /* RNF06 - a tela já impede passar do estoque; a API confere de novo. */
     if (quantidade > produto.estoque) {
       mostrarErro('Estoque insuficiente para ' + produto.nome + ': restam ' +
                   produto.estoque + ' unidade(s).');
       return;
     }
 
-    if (item) { item.quantidade = quantidade; } else { carrinho.push({ idProduto: idProduto, quantidade: 1 }); }
+    if (item) { item.quantidade = quantidade; }
+    else { carrinho.push({ idProduto: idProduto, quantidade: 1 }); }
     redesenhar();
   }
 
@@ -204,13 +222,16 @@
   }
 
   /* ----------------------- finalizar a venda (RF05) ---------------------- */
-  botaoFinalizar.addEventListener('click', function () {
+  botaoFinalizar.addEventListener('click', async function () {
     limparMensagens();
+    botaoFinalizar.disabled = true;
 
-    var resultado = Banco.registrarVenda(carrinho, campoPagamento.value);
-
-    if (!resultado.ok) {
-      mostrarErro(resultado.erro);
+    var venda;
+    try {
+      venda = await Banco.registrarVenda(carrinho, campoPagamento.value);
+    } catch (e) {
+      mostrarErro(e.message);
+      await carregarProdutos();
       redesenhar();
       return;
     }
@@ -218,26 +239,39 @@
     carrinho = [];
     campoPagamento.value = '';
 
-    caixaSucesso.textContent = 'Venda #' + resultado.venda.numero + ' registrada no valor de ' +
-                               App.moeda(resultado.venda.total) + '. O estoque foi atualizado.';
+    caixaSucesso.textContent = 'Venda #' + venda.numero + ' registrada no valor de ' +
+                               App.moeda(venda.total) + '. O estoque foi atualizado.';
     caixaSucesso.classList.remove('oculto');
 
-    atualizarSubtitulo();
+    /* Recarrega da API para que a tela mostre o estoque já atualizado. */
+    await carregarProdutos();
     redesenhar();
-    montarHistorico();
+    await montarHistorico();
+    await atualizarSubtitulo(Banco.sessaoAtual());
   });
 
-  /* ------------------------- historico (RF10) ---------------------------- */
-  function montarHistorico() {
-    var vendas = Banco.listarVendas();
-    resumoHistorico.textContent = vendas.length + (vendas.length === 1 ? ' venda registrada' : ' vendas registradas');
+  /* ------------------------- histórico (RF10) ---------------------------- */
+  async function montarHistorico() {
+    App.carregando(areaHistorico, 'Carregando o histórico…');
+
+    var vendas;
+    try {
+      vendas = await Banco.listarVendas(30);
+    } catch (e) {
+      App.erro(areaHistorico, e);
+      resumoHistorico.textContent = '';
+      return;
+    }
+
+    resumoHistorico.textContent = vendas.length +
+      (vendas.length === 1 ? ' venda registrada' : ' vendas registradas');
 
     if (!vendas.length) {
       areaHistorico.innerHTML = '<p class="vazio">Nenhuma venda registrada até o momento.</p>';
       return;
     }
 
-    areaHistorico.innerHTML = vendas.slice(0, 30).map(function (v) {
+    areaHistorico.innerHTML = vendas.map(function (v) {
       var itens = v.itens.map(function (i) {
         return '<div class="linha-reg">' +
                  '<div><div class="n">' + App.escapar(i.nome) + '</div>' +
@@ -261,7 +295,7 @@
     }).join('');
   }
 
-  /* ----------------------------- alternancia ----------------------------- */
+  /* ----------------------------- alternância ----------------------------- */
   chipNova.addEventListener('click', function () {
     chipNova.classList.add('on');
     chipHistorico.classList.remove('on');
@@ -269,20 +303,32 @@
     painelHistorico.classList.add('oculto');
   });
 
-  chipHistorico.addEventListener('click', function () {
+  chipHistorico.addEventListener('click', async function () {
     chipHistorico.classList.add('on');
     chipNova.classList.remove('on');
     painelHistorico.classList.remove('oculto');
     painelNova.classList.add('oculto');
-    montarHistorico();
+    await montarHistorico();
   });
 
+  var esperaBusca = null;
   campoBusca.addEventListener('input', function () {
     termo = campoBusca.value;
-    montarDisponiveis();
+    clearTimeout(esperaBusca);
+    esperaBusca = setTimeout(async function () {
+      await carregarProdutos();
+      montarDisponiveis();
+    }, 300);
   });
 
-  atualizarSubtitulo();
-  redesenhar();
-  montarHistorico();
+  /* ------------------------------- início -------------------------------- */
+  (async function () {
+    var sessao = await App.iniciar('vendas');
+    if (!sessao) { return; }
+
+    await atualizarSubtitulo(sessao);
+    await carregarProdutos();
+    redesenhar();
+    await montarHistorico();
+  })();
 })();

@@ -7,9 +7,6 @@
 (function () {
   'use strict';
 
-  var sessao = App.iniciar('relatorios');
-  if (!sessao) { return; }
-
   var periodoAtual = 'mes';
 
   var areaGrafico = document.getElementById('grafico');
@@ -44,7 +41,7 @@
       return '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" ' +
              'width="' + larguraBarra.toFixed(1) + '" height="' + alturaBarra.toFixed(1) + '" ' +
              'rx="3" fill="' + (ultima ? '#4F6EF7' : '#8B5CF6') + '">' +
-             '<title>' + App.data(d.data) + ': ' + App.moeda(d.valor) + '</title></rect>';
+             '<title>' + App.data(d.data + 'T12:00:00') + ': ' + App.moeda(d.valor) + '</title></rect>';
     }).join('');
 
     areaGrafico.innerHTML = barras +
@@ -53,9 +50,9 @@
     /* rotulos do eixo: primeiro, meio e ultimo dia do periodo */
     var meio = dias[Math.floor(dias.length / 2)];
     areaEixo.innerHTML =
-      '<span>' + App.dataCurta(dias[0].data) + '</span>' +
-      (dias.length > 2 ? '<span>' + App.dataCurta(meio.data) + '</span>' : '') +
-      '<span>' + App.dataCurta(dias[dias.length - 1].data) + '</span>';
+      '<span>' + App.dataCurta(dias[0].data + 'T12:00:00') + '</span>' +
+      (dias.length > 2 ? '<span>' + App.dataCurta(meio.data + 'T12:00:00') + '</span>' : '') +
+      '<span>' + App.dataCurta(dias[dias.length - 1].data + 'T12:00:00') + '</span>';
   }
 
   /* ---------------------- ranking de mais vendidos ----------------------- */
@@ -107,8 +104,23 @@
   }
 
   /* ------------------------------ atualizar ------------------------------ */
-  function atualizar() {
-    var r = Banco.relatorio(periodoAtual);
+  async function atualizar() {
+    App.carregando(areaMaisVendidos, 'Carregando…');
+    App.carregando(areaLista, 'Carregando…');
+    document.getElementById('faturamento').textContent = '…';
+
+    var r;
+    try {
+      r = await Banco.relatorio(periodoAtual);
+    } catch (e) {
+      document.getElementById('faturamento').textContent = App.moeda(0);
+      document.getElementById('periodo').textContent = 'não foi possível carregar';
+      areaGrafico.innerHTML = '';
+      areaEixo.innerHTML = '';
+      App.erro(areaMaisVendidos, e);
+      areaLista.innerHTML = '';
+      return;
+    }
 
     var rotulos = {
       hoje: 'Movimento de hoje',
@@ -116,7 +128,7 @@
       mes: 'Mês atual'
     };
     document.getElementById('periodo').textContent =
-      rotulos[periodoAtual] + ' · ' + App.data(r.inicio) + ' a ' + App.data(r.fim);
+      rotulos[periodoAtual] + ' · ' + App.data(r.de + 'T12:00:00') + ' a ' + App.data(r.ate + 'T12:00:00');
 
     document.getElementById('faturamento').textContent = App.moeda(r.faturamento);
     document.getElementById('qtd-vendas').textContent = App.numero(r.quantidade);
@@ -155,5 +167,10 @@
     });
   });
 
-  atualizar();
+  /* ------------------------------- início -------------------------------- */
+  (async function () {
+    var sessao = await App.iniciar('relatorios');
+    if (!sessao) { return; }
+    await atualizar();
+  })();
 })();
